@@ -1,0 +1,1066 @@
+#!/usr/bin/env bash
+# pvm: manage the PHP versions installed side by side (php8.2, php8.3, ...)
+# from packages.sury.org/php on Debian and Ubuntu. That repository replaced
+# ppa:ondrej/php, which is frozen. Run `pvm help` for the commands.
+set -euo pipefail
+
+# The release workflow replaces "dev" with the release's version.
+readonly PVM_VERSION=dev
+readonly REPO_URL=https://packages.sury.org/php
+readonly REPO_KEYRING_URL=https://packages.sury.org/debsuryorg-archive-keyring.deb
+readonly REPO_KEYRING=/usr/share/keyrings/debsuryorg-archive-keyring.gpg
+readonly REPO_SOURCE=/etc/apt/sources.list.d/php.sources
+readonly OLD_PPA=ppa:ondrej/php
+readonly XDEBUG_OVERRIDES=/etc/php/xdebug-overrides.ini
+readonly SHIM_ROOT=${XDG_DATA_HOME:-$HOME/.local/share}/pvm/shims
+readonly CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/pvm
+readonly SUPPORT_URL=https://endoflife.date/api/v1/products/php
+readonly SUPPORT_CACHE=$CACHE_DIR/php-support.json
+# phpX.Y-* packages that are SAPIs or build files, not extensions
+readonly NON_EXTENSIONS='cgi cli common dev embed fpm litespeed phpdbg'
+# Versioned commands the PHP packages put in /usr/bin (php8.4, phpize8.4, ...);
+# each is also an update-alternatives group of the same name.
+readonly TOOLS='php phar phar.phar php-config phpize php-cgi phpdbg'
+
+usage() {
+  cat <<'EOF'
+pvm: manage the PHP versions installed side by side from packages.sury.org/php
+(Debian and Ubuntu; it replaced ppa:ondrej/php, which is frozen)
+
+Setup:
+  pvm repo [--yes]               add that repository to apt if it is missing, or move to it
+                                 from the frozen PPA; says what it will do and asks first
+
+Versions:
+  pvm                            list installed versions; * marks the system default,
+                                 > the version this shell uses (pvm use)
+  pvm X.Y                        make phpX.Y the system default (php, phar, phpize, ...)
+  pvm use X.Y                    use phpX.Y in this shell only
+  pvm use                        use the version named in the nearest .php-version file
+  pvm use system                 go back to the system default in this shell
+  pvm show                       list the ten newest PHP versions apt can install,
+                                 with their upstream support status
+  pvm install X.Y                install phpX.Y with the extensions the other versions have
+  pvm remove X.Y                 uninstall phpX.Y (apt lists what goes and asks first)
+
+Extensions:
+  pvm ext-show [TEXT]            list the extensions apt offers and the PHP versions that
+                                 have each; TEXT filters by name or description
+  pvm ext-install EXT [EXT ...]  install extensions for every installed version
+  pvm ext-remove EXT [EXT ...]   remove extensions from every installed version
+  pvm xdebug [on|off]            show xdebug's state, or turn it on or off for every version
+
+Shell:
+  pvm init bash                  print the shell integration (pvm use, tab completion);
+                                 ~/.bashrc loads it with: eval "$(pvm init bash)"
+  pvm help                       show this help
+  pvm --version                  show pvm's version
+
+EXT is the package suffix: `pvm ext-install gmp` installs php8.X-gmp.
+ext-gmp and php-gmp work too.
+
+Commands that change the system use sudo. install and ext-install refresh
+apt's package lists first. Installing or removing a version never changes
+the system default.
+
+The system default and pvm use cover the command-line tools. Apache and
+php-fpm keep serving the version they are set up with.
+
+xdebug settings for every version's command line go in
+/etc/php/xdebug-overrides.ini, a file you create; pvm links it into each version.
+EOF
+}
+
+die() {
+  printf 'pvm: %s\n' "$*" >&2
+  exit 1
+}
+
+usage_error() {
+  printf "pvm: %s\nRun 'pvm help' for the commands.\n" "$*" >&2
+  exit 2
+}
+
+is_version() { [[ $1 =~ ^[0-9]+\.[0-9]+$ ]]; }
+
+# Versions registered as alternatives for /usr/bin/php, oldest first.
+installed_versions() {
+  local paths
+  paths=$(update-alternatives --list php 2>/dev/null) || return 0
+  sed -n 's|^/usr/bin/php\([0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' <<<"$paths" | sort -V
+}
+
+is_installed_version() {
+  local x
+  for x in $(installed_versions); do
+    if [[ $x == "$1" ]]; then return 0; fi
+  done
+  return 1
+}
+
+not_installed() {
+  die "PHP $1 is not installed (installed: $(installed_versions | paste -sd ' ')). Install it with: pvm install $1"
+}
+
+# Version the system's `php` command resolves to (empty if unknown).
+current_version() {
+  local target
+  target=$(readlink -f /usr/bin/php 2>/dev/null) || return 0
+  if [[ $target =~ /php([0-9]+\.[0-9]+)$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
+
+# Version this shell uses through `pvm use` (empty if it follows the default,
+# or if another php comes before pvm's on PATH).
+shell_version() {
+  if [[ -n ${PVM_USE-} && -n ${PVM_SHIM-} && $(command -v php) == "$PVM_SHIM/php" ]]; then
+    printf '%s\n' "$PVM_USE"
+  fi
+}
+
+# Prints "INSTALLED CANDIDATE" apt versions for a package; "(none)" when absent.
+apt_versions() {
+  local out
+  # LC_ALL=C: apt translates the "Installed:" and "Candidate:" labels read here
+  out=$(LC_ALL=C apt-cache policy "$1" 2>/dev/null) || out=''
+  awk '$1 == "Installed:" { i = $2 } $1 == "Candidate:" { c = $2 }
+       END { print (i ? i : "(none)"), (c ? c : "(none)") }' <<<"$out"
+}
+
+pkg_available() {
+  local inst cand
+  read -r inst cand < <(apt_versions "$1")
+  [[ $cand != '(none)' ]]
+}
+
+pkg_installed() {
+  local status
+  status=$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) || return 1
+  [[ $status == installed ]]
+}
+
+# Installed packages matching a dpkg pattern such as 'php8.3-*'.
+installed_pkgs() {
+  local out
+  out=$(dpkg-query -W -f='${Package} ${db:Status-Status}\n' "$1" 2>/dev/null) || return 0
+  awk '$2 == "installed" { print $1 }' <<<"$out"
+}
+
+# Whether apt's package sources include one matching the regex $1.
+apt_has_source() {
+  local pol
+  pol=$(apt-cache policy 2>/dev/null) || return 1
+  grep -qE "$1" <<<"$pol"
+}
+
+has_repo() { apt_has_source 'packages\.sury\.org/php'; }
+has_old_ppa() { apt_has_source 'o=LP-PPA-ondrej-php|/ondrej/php/'; }
+
+# Which PHP package repository apt can see: "current" (packages.sury.org/php),
+# "frozen" (only ppa:ondrej/php, which gets no more updates) or nothing.
+php_repo() {
+  if has_repo; then
+    echo current
+  elif has_old_ppa; then
+    echo frozen
+  fi
+}
+
+# One line of advice when apt lacks the current PHP repository (else nothing).
+repo_advice() {
+  case $(php_repo) in
+    current) ;;
+    frozen) echo "$OLD_PPA is frozen and gets no more updates. Move to its replacement with: pvm repo" ;;
+    *) echo "apt has no PHP repository, only your distro's own packages. Add it with: pvm repo" ;;
+  esac
+}
+
+# Dies with message $1 about something apt doesn't have, adding the repository
+# advice when that is the likely reason.
+die_unavailable() {
+  local advice
+  advice=$(repo_advice)
+  if [[ -n $advice ]]; then die "$1"$'\n'"$advice"; fi
+  die "$1"
+}
+
+# Prints field $1 (PRETTY_NAME, VERSION_CODENAME, ...) of /etc/os-release.
+# The file is parsed, not sourced: its names (SUPPORT_URL, ...) could clash.
+os_field() {
+  local line
+  line=$(grep -m 1 "^$1=" /etc/os-release 2>/dev/null) || return 0
+  line=${line#*=}
+  line=${line#[\"\']}
+  printf '%s\n' "${line%[\"\']}"
+}
+
+xdebug_enabled() { /usr/sbin/phpquery -v "$1" -s cli -m xdebug >/dev/null 2>&1; }
+
+# Links the shared xdebug settings into version $1's command-line config.
+link_xdebug_overrides() {
+  if [[ -f $XDEBUG_OVERRIDES && -d /etc/php/$1/cli/conf.d ]]; then
+    sudo ln -sfn "$XDEBUG_OVERRIDES" "/etc/php/$1/cli/conf.d/99-xdebug-overrides.ini"
+  fi
+}
+
+# Turns xdebug off for version $1 when it is off for version $2, the one to
+# match. A freshly installed xdebug package starts out on.
+match_xdebug_state() {
+  local v=$1 ref=${2-}
+  [[ -n $ref && $ref != "$v" ]] || return 0
+  pkg_installed "php$v-xdebug" && pkg_installed "php$ref-xdebug" || return 0
+  if ! xdebug_enabled "$ref"; then
+    sudo /usr/sbin/phpdismod -v "$v" -s ALL xdebug
+  fi
+}
+
+# 1:7.4.33-31+ubuntu24.04.1+deb.sury.org+1 -> 7.4.33; 8.6.0~rc3-1+... -> 8.6.0RC3
+upstream_version() {
+  local v=${1#*:}
+  v=${v%%-*}
+  v=${v/"~rc"/RC}
+  v=${v/"~beta"/beta}
+  v=${v/"~alpha"/alpha}
+  printf '%s\n' "$v"
+}
+
+# Lower-cases an extension name and strips ext-/php- prefixes; dies on junk.
+normalize_ext() {
+  local n=${1,,}
+  n=${n#ext-}
+  n=${n#php-}
+  [[ $n =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "not an extension name: $1"
+  printf '%s\n' "$n"
+}
+
+# Module list of version $1 as `php -m` gives it, lower-cased and with _ for
+# spaces (empty if that php won't run).
+module_list() { "/usr/bin/php$1" -d xdebug.mode=off -m 2>/dev/null | tr 'A-Z ' 'a-z_' || :; }
+
+# Whether extension $1 is compiled into the PHP that has module list $2.
+is_builtin() {
+  local name=$1
+  if [[ $name == opcache ]]; then name=zend_opcache; fi # php -m calls it "Zend OPcache"
+  grep -qxF "$name" <<<"$2"
+}
+
+# Drops the non-extension suffixes (cli, common, ...) from a list on stdin.
+filter_extensions() { grep -vxF -f <(tr ' ' '\n' <<<"$NON_EXTENSIONS") || :; }
+
+# Package suffixes (cli, curl, redis, ...) explicitly installed for any version,
+# so a newly installed version gets the same set.
+reference_suffixes() {
+  {
+    echo cli
+    apt-mark showmanual | sed -n 's/^php[0-9][0-9]*\.[0-9][0-9]*-\(.*\)$/\1/p'
+  } | sort -u
+}
+
+# Prints tab-separated rows from stdin as aligned columns under the
+# |-separated headers in $1.
+format_table() {
+  awk -F '\t' -v H="$1" '
+    BEGIN { nh = split(H, h, "|"); for (i = 1; i <= nh; i++) w[i] = length(h[i]) }
+    { for (i = 1; i <= NF; i++) { f[NR, i] = $i; if (length($i) > w[i]) w[i] = length($i) } }
+    function row(get,    i, line) {
+      line = ""
+      for (i = 1; i <= nh; i++) line = line sprintf("%-" w[i] "s  ", get[i])
+      sub(/ +$/, "", line)
+      print line
+    }
+    END {
+      row(h)
+      for (r = 1; r <= NR; r++) { for (i = 1; i <= nh; i++) cur[i] = f[r, i]; row(cur) }
+    }'
+}
+
+# Prints the startup errors of each version given, such as an extension whose
+# .so won't load (a package can miss a dependency); returns 1 if any had some.
+check_startup() {
+  local v out bad=0
+  for v in "$@"; do
+    # ';' and not an empty script: PHP 7 exits 254 when -r is given nothing to run
+    out=$("/usr/bin/php$v" -d xdebug.mode=off -r ';' 2>&1 </dev/null) || out+=$'\n'"(php$v exited with an error)"
+    if [[ -n $out ]]; then
+      bad=1
+      printf '\nphp%s reports startup errors:\n%s\n' "$v" "$(head -n 3 <<<"$out")" >&2
+    fi
+  done
+  return "$bad"
+}
+
+# Path that alternative group $1 offers for version $2 (empty if it has none).
+alt_path() {
+  local alts p re="(^|[^0-9.])${2//./[.]}\$"
+  alts=$(update-alternatives --list "$1" 2>/dev/null) || return 0
+  while IFS= read -r p; do
+    if [[ $p =~ $re ]]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done <<<"$alts"
+}
+
+# Points every command-line tool that version $1 has (php, phar, phpize, ...)
+# at it, in manual mode, so that installing a newer version can't move them.
+set_default() {
+  local v=$1 name path out
+  for name in $TOOLS php-cgi-bin; do
+    path=$(alt_path "$name" "$v")
+    [[ -n $path ]] || continue
+    if ! out=$(sudo update-alternatives --set "$name" "$path" 2>&1); then
+      printf '%s\n' "$out" >&2
+      die "could not point $name at $path"
+    fi
+  done
+}
+
+# Tools that some other version has but version $1 doesn't, one per line; the
+# default can't follow for those.
+unswitched_tools() {
+  local v=$1 name alts
+  for name in $TOOLS; do
+    alts=$(update-alternatives --list "$name" 2>/dev/null) || continue
+    if [[ -n $alts && -z $(alt_path "$name" "$v") ]]; then
+      printf '%s\n' "$name"
+    fi
+  done
+}
+
+# Versions with a web server package (Apache module or php-fpm), one per line.
+web_versions() {
+  {
+    installed_pkgs 'libapache2-mod-php*'
+    installed_pkgs 'php*-fpm'
+  } | sed -n 's/^\(libapache2-mod-\)\{0,1\}php\([0-9][0-9]*\.[0-9][0-9]*\).*/\2/p' | sort -uV
+}
+
+refresh_apt() {
+  sudo -v # ask for the password up front
+  echo "Refreshing apt's package lists..."
+  sudo apt-get update -qq
+}
+
+list() {
+  local -a versions
+  local cur sv mode note v mark
+  mapfile -t versions < <(installed_versions)
+  ((${#versions[@]})) || die "no PHP versions are installed yet; see what's available with: pvm show"
+  cur=$(current_version)
+  sv=$(shell_version)
+  for v in "${versions[@]}"; do
+    mark=''
+    if [[ $v == "$cur" ]]; then mark+='*'; fi
+    if [[ $v == "$sv" ]]; then mark+='>'; fi
+    # -n skips the ini files, so xdebug doesn't load just to print a version
+    printf '%-2s %-5s %s\n' "$mark" "$v" "$("/usr/bin/php$v" -n -r 'echo PHP_VERSION;')"
+  done
+  mode=$(update-alternatives --query php | sed -n 's/^Status: //p')
+  case $mode in
+    manual) note='pinned: installing other versions will not change it' ;;
+    auto) note='auto: follows the newest installed version' ;;
+    *) note=$mode ;;
+  esac
+  printf '\nphp -> php%s (system default; %s)\n' "${cur:-?}" "$note"
+  if [[ -n $sv ]]; then
+    printf 'this shell -> php%s (pvm use; pvm use system goes back to the default)\n' "$sv"
+  elif [[ -n ${PVM_USE-} ]]; then
+    printf 'pvm use %s is set in this shell, but another php comes first on PATH: %s\n' \
+      "$PVM_USE" "$(command -v php || echo none)"
+  fi
+}
+
+# Prints "X.Y|end-of-active-support|end-of-life" per PHP branch (either date
+# can be empty) from a daily cache of endoflife.date's data; prints nothing
+# when it can't get any.
+support_dates() {
+  local tmp
+  command -v jq >/dev/null || return 0
+  if [[ ! -s $SUPPORT_CACHE || -n $(find "$SUPPORT_CACHE" -mmin +1440 2>/dev/null) ]]; then
+    mkdir -p "$CACHE_DIR"
+    tmp=$(mktemp "$CACHE_DIR/.php-support.XXXXXX")
+    if curl -fsS --max-time 5 -o "$tmp" "$SUPPORT_URL" 2>/dev/null &&
+      jq -e '.result.releases | length > 0' "$tmp" >/dev/null 2>&1; then
+      mv -f "$tmp" "$SUPPORT_CACHE"
+    else
+      rm -f "$tmp" # keep using a stale cache, if there is one
+    fi
+  fi
+  [[ -s $SUPPORT_CACHE ]] || return 0
+  # "|" and not a tab between the fields: read would merge the tabs around an empty one
+  jq -r '.result.releases[] | "\(.name)|\(.eoasFrom // "")|\(.eolFrom // "")"' "$SUPPORT_CACHE" 2>/dev/null || return 0
+}
+
+show() {
+  local -a all rows=()
+  local -A eoas=() eol=()
+  local cur v inst cand mark installed support today name a e have_support='' advice
+  mapfile -t all < <(apt-cache pkgnames php 2>/dev/null |
+    sed -n 's/^php\([0-9][0-9]*\.[0-9][0-9]*\)-cli$/\1/p' | sort -rV)
+  ((${#all[@]})) || die_unavailable "apt has no phpX.Y-cli packages"
+  while IFS='|' read -r name a e; do
+    if [[ -n $name ]]; then
+      eoas[$name]=$a
+      eol[$name]=$e
+      have_support=1
+    fi
+  done < <(support_dates)
+  today=$(date +%F)
+  cur=$(current_version)
+  for v in "${all[@]:0:10}"; do
+    read -r inst cand < <(apt_versions "php$v-cli")
+    mark=''
+    if [[ $v == "$cur" ]]; then mark='*'; fi
+    installed='-'
+    if [[ $inst != '(none)' ]]; then
+      installed='yes'
+      if [[ $inst != "$cand" ]]; then installed+=', update available'; fi
+    fi
+    # a = end of active support, e = end of life; upstream may not have set either
+    a=${eoas[$v]-} e=${eol[$v]-}
+    if [[ -n $e && ! $today < $e ]]; then
+      support="end of life since $e"
+    elif [[ -n $a && $today < $a ]]; then
+      support="active until $a"
+    elif [[ -n $a && -n $e ]]; then
+      support="security fixes only, until $e"
+    elif [[ -n $a ]]; then
+      support='security fixes only'
+    elif [[ -n $e ]]; then
+      support="supported until $e"
+    elif [[ $cand == *'~'* ]]; then
+      support='pre-release'
+    else
+      support='-'
+    fi
+    rows+=("$mark"$'\t'"$v"$'\t'"$(upstream_version "$cand")"$'\t'"$installed"$'\t'"$support")
+  done
+  printf 'Ten newest PHP versions apt can install:\n\n'
+  printf '%s\n' "${rows[@]}" | format_table " |VERSION|APT HAS|INSTALLED|SUPPORT"
+  printf '\n* = the system default. apt data is from the last apt-get update.\n'
+  if [[ -n $have_support ]]; then
+    printf 'Support dates are from endoflife.date, as of %s.\n' "$(date -r "$SUPPORT_CACHE" +%F)"
+  elif ! command -v jq >/dev/null; then
+    printf 'Support dates need jq, which is not installed.\n'
+  elif ! command -v curl >/dev/null; then
+    printf 'Support dates need curl, which is not installed.\n'
+  else
+    printf "Support dates are unavailable: couldn't reach endoflife.date.\n"
+  fi
+  advice=$(repo_advice)
+  if [[ -n $advice ]]; then printf '\n%s\n' "$advice"; fi
+}
+
+switch_to() {
+  local v=${1#php} sv web
+  local -a left
+  is_installed_version "$v" || not_installed "$v"
+  sudo -v # ask for the password up front, outside the captured output in set_default
+  set_default "$v"
+  printf 'php -> php%s (%s)\n' "$v" "$(/usr/bin/php -n -r 'echo PHP_VERSION;')"
+  mapfile -t left < <(unswitched_tools "$v")
+  if ((${#left[@]})); then
+    printf 'Not switched, because PHP %s has no package for them: %s\n' "$v" "${left[*]}"
+  fi
+  web=$(web_versions | grep -vxF "$v" | paste -sd ' ' || :)
+  if [[ -n $web ]]; then
+    printf 'Web servers are not switched: the Apache module or php-fpm for PHP %s stays as it is.\n' "$web"
+  fi
+  sv=$(shell_version)
+  if [[ -n $sv && $sv != "$v" ]]; then
+    printf 'This shell still runs php%s (pvm use); pvm use system follows the default.\n' "$sv"
+  fi
+}
+
+install_version() {
+  local v=${1#php} prev inst cand s mods
+  local -a suffixes pkgs=() skipped=() lacking=()
+  is_version "$v" || usage_error "pvm install takes a version like 8.4, not '$1'"
+  refresh_apt
+  read -r inst cand < <(apt_versions "php$v-cli")
+  [[ $cand != '(none)' ]] || die_unavailable "PHP $v isn't available from apt; see what is with: pvm show"
+
+  mapfile -t suffixes < <(reference_suffixes)
+  for s in "${suffixes[@]}"; do
+    if pkg_available "php$v-$s"; then pkgs+=("php$v-$s"); else skipped+=("$s"); fi
+  done
+
+  if is_installed_version "$v"; then echo "PHP $v is already installed; adding any extensions it lacks."; fi
+  if [[ $cand == *'~'* ]]; then echo "Note: $(upstream_version "$cand") is a pre-release."; fi
+  # Auto-mode alternatives (php if never pinned, phar, ...) jump to the newest
+  # version as soon as its package is set up. Pin the current default before
+  # apt runs, so it holds even when apt fails or is interrupted partway.
+  prev=$(current_version)
+  if [[ -n $prev && $prev != "$v" ]]; then set_default "$prev"; fi
+  echo "Installing: ${pkgs[*]}"
+  sudo apt-get install -y "${pkgs[@]}"
+
+  # Same xdebug settings, and the same on/off state, as the default version
+  link_xdebug_overrides "$v"
+  match_xdebug_state "$v" "$prev"
+
+  [[ -x /usr/bin/php$v ]] || die "apt finished but /usr/bin/php$v is missing"
+  check_startup "$v" || echo "PHP $v installed, but it reports the startup errors above." >&2
+  printf '\nInstalled PHP %s.\n' "$("/usr/bin/php$v" -n -r 'echo PHP_VERSION;')"
+  # A suffix with no package may have moved into PHP itself, as opcache did in 8.5
+  mods=$(module_list "$v")
+  for s in "${skipped[@]}"; do
+    is_builtin "$s" "$mods" || lacking+=("$s")
+  done
+  if ((${#lacking[@]})); then
+    printf 'Other versions have these, but there is no package for %s yet: %s\n' "$v" "${lacking[*]}"
+  fi
+  printf 'php -> php%s (switch with: pvm %s, or pvm use %s for this shell only)\n' "$(current_version)" "$v" "$v"
+}
+
+remove_version() {
+  local v=${1#php} cur link
+  local -a pkgs
+  is_version "$v" || usage_error "pvm remove takes a version like 8.4, not '$1'"
+  mapfile -t pkgs < <(installed_pkgs "php$v-*")
+  ((${#pkgs[@]})) || die "PHP $v isn't installed"
+  cur=$(current_version)
+  [[ $v != "$cur" ]] || die "PHP $v is the system default; switch to another version first (pvm X.Y)"
+
+  sudo -v
+  echo "Removing PHP $v: ${pkgs[*]}"
+  # Nothing is touched before apt has asked and finished, so a cancelled or
+  # interrupted removal leaves this version exactly as it was.
+  sudo apt-get purge "${pkgs[@]}" || die "apt didn't remove PHP $v"
+  # Our xdebug link isn't dpkg's, so dpkg keeps it and the folders that hold it.
+  link=/etc/php/$v/cli/conf.d/99-xdebug-overrides.ini
+  if [[ -L $link && ! -e /usr/bin/php$v ]]; then
+    sudo rm -f "$link"
+    sudo rmdir --ignore-fail-on-non-empty "${link%/*}" "/etc/php/$v/cli" "/etc/php/$v" 2>/dev/null || :
+  fi
+  rm -rf "${SHIM_ROOT:?}/$v"
+  # phar and phar.phar may have pointed at the removed version
+  if [[ -n $cur ]]; then set_default "$cur"; fi
+  printf '\nRemoved PHP %s. php -> php%s\n' "$v" "$(current_version)"
+}
+
+ext_show() {
+  local filter=${1-} start rows
+  local -a all universe installed
+  mapfile -t all < <(apt-cache pkgnames php 2>/dev/null |
+    sed -n 's/^php\([0-9][0-9]*\.[0-9][0-9]*\)-cli$/\1/p' | sort -V)
+  ((${#all[@]})) || die_unavailable "apt has no phpX.Y-cli packages"
+  start=$((${#all[@]} > 10 ? ${#all[@]} - 10 : 0))
+  universe=("${all[@]:start}")
+  mapfile -t installed < <(installed_versions)
+
+  rows=$(
+    # FILTER goes through the environment: awk would expand backslashes in a -v value
+    apt-cache search --names-only '^php[0-9]+\.[0-9]+-' | FILTER=${filter,,} awk \
+      -v U="${universe[*]}" -v IV="${installed[*]}" \
+      -v INST="$(installed_pkgs 'php*')" -v SKIP="$NON_EXTENSIONS" '
+      BEGIN {
+        FILTER = ENVIRON["FILTER"]
+        nu = split(U, u, " ")
+        for (i = 1; i <= nu; i++) pos[u[i]] = i
+        niv = split(IV, iv, " ")
+        n = split(INST, ip, "\n")
+        for (i = 1; i <= n; i++) isinst[ip[i]] = 1
+        n = split(SKIP, x, " ")
+        for (i = 1; i <= n; i++) skip[x[i]] = 1
+      }
+      match($1, /^php[0-9]+\.[0-9]+-/) {
+        ver = substr($1, 4, RLENGTH - 4)
+        ext = substr($1, RLENGTH + 1)
+        if (!(ver in pos) || (ext in skip)) next
+        desc = $0
+        sub(/^[^ ]+ - /, "", desc)
+        has[ext, ver] = 1
+        if (!(ext in dpos) || pos[ver] > dpos[ext]) { dpos[ext] = pos[ver]; d[ext] = desc }
+      }
+      END {
+        for (ext in dpos) {
+          if (FILTER != "" && index(tolower(ext " " d[ext]), FILTER) == 0) continue
+          r = ""
+          for (i = 1; i <= nu; i++) {
+            if (!((ext, u[i]) in has)) continue
+            for (j = i; j < nu && ((ext, u[j + 1]) in has); j++) {}
+            r = r (r == "" ? "" : ", ") (i == j ? u[i] : u[i] "-" u[j])
+            i = j
+          }
+          c = 0
+          lst = ""
+          for (k = 1; k <= niv; k++) {
+            if (("php" iv[k] "-" ext) in isinst) { c++; lst = lst (lst == "" ? "" : " ") iv[k] }
+          }
+          printf "%s\t%s\t%s\t%s\n", ext, r, (c == 0 ? "-" : (c == niv ? "all" : lst)), d[ext]
+        }
+      }' | sort -t $'\t' -k1,1
+  )
+  [[ -n $rows ]] || die "no extension matches '$filter'"
+
+  printf 'Extensions apt can install for the ten newest PHP versions (%s-%s):\n\n' "${universe[0]}" "${universe[-1]}"
+  format_table "EXTENSION|PHP VERSIONS|INSTALLED|DESCRIPTION" <<<"$rows"
+  printf '\nINSTALLED: all = every installed version (%s). Extensions built into PHP, such as\n' "${installed[*]:-none}"
+  printf "pcntl, aren't separate packages. From apt's package lists as of the last apt-get update.\n"
+}
+
+ext_install() {
+  local -a versions names=() pkgs=() have=() builtin=() missing=() unknown=()
+  local -A mods=()
+  local raw n v pkg xref=''
+  local -a v_have v_builtin v_missing
+  mapfile -t versions < <(installed_versions)
+  ((${#versions[@]})) || die "no PHP versions are installed yet; start with: pvm install X.Y"
+  for raw in "$@"; do
+    n=$(normalize_ext "$raw")
+    [[ " $NON_EXTENSIONS " != *" $n "* ]] ||
+      die "$n is a part of PHP, not an extension, so pvm leaves it to apt: sudo apt-get install phpX.Y-$n"
+    if [[ " ${names[*]} " != *" $n "* ]]; then names+=("$n"); fi
+  done
+
+  refresh_apt
+  for v in "${versions[@]}"; do
+    mods[$v]=$(module_list "$v")
+  done
+
+  for n in "${names[@]}"; do
+    v_have=() v_builtin=() v_missing=()
+    for v in "${versions[@]}"; do
+      pkg=php$v-$n
+      if pkg_installed "$pkg"; then
+        v_have+=("$v")
+      elif is_builtin "$n" "${mods[$v]}"; then
+        v_builtin+=("$v")
+      elif pkg_available "$pkg"; then
+        pkgs+=("$pkg")
+      else
+        v_missing+=("$v")
+      fi
+    done
+    if ((${#v_missing[@]} == ${#versions[@]})); then unknown+=("$n"); fi
+    if ((${#v_have[@]})); then have+=("$n (${v_have[*]})"); fi
+    if ((${#v_builtin[@]})); then builtin+=("$n (${v_builtin[*]})"); fi
+    if ((${#v_missing[@]})); then missing+=("$n (${v_missing[*]})"); fi
+  done
+
+  if ((${#unknown[@]})); then
+    die_unavailable "no package for: ${unknown[*]}. Check the name with: pvm ext-show ${unknown[0]}"
+  fi
+  if ((${#have[@]})); then printf 'Already installed: %s\n' "${have[*]}"; fi
+  if ((${#builtin[@]})); then printf 'Built into PHP, nothing to install: %s\n' "${builtin[*]}"; fi
+  if ((${#missing[@]})); then printf 'No package for these versions, skipped: %s\n' "${missing[*]}"; fi
+  if ((${#pkgs[@]} == 0)); then
+    echo "Nothing to install."
+    return 0
+  fi
+  # The version whose xdebug on/off state the new xdebug installs will copy:
+  # the system default if it has xdebug, else any version that does.
+  if [[ " ${names[*]} " == *' xdebug '* ]]; then
+    for v in "$(current_version)" "${versions[@]}"; do
+      if [[ -n $v ]] && pkg_installed "php$v-xdebug"; then
+        xref=$v
+        break
+      fi
+    done
+  fi
+  echo "Installing: ${pkgs[*]}"
+  sudo apt-get install -y "${pkgs[@]}"
+  printf '\nInstalled: %s\n' "${pkgs[*]}"
+
+  # Same xdebug settings, and the same on/off state, as the versions that had it
+  for pkg in "${pkgs[@]}"; do
+    if [[ $pkg =~ ^php([0-9]+\.[0-9]+)-xdebug$ ]]; then
+      v=${BASH_REMATCH[1]}
+      link_xdebug_overrides "$v"
+      match_xdebug_state "$v" "$xref"
+    fi
+  done
+
+  local -a touched
+  mapfile -t touched < <(printf '%s\n' "${pkgs[@]}" | sed -n 's/^php\([0-9][0-9]*\.[0-9][0-9]*\)-.*/\1/p' | sort -uV)
+  if ! check_startup "${touched[@]}"; then
+    die "PHP reports the startup errors above. If this install caused them, pvm ext-remove ${names[*]} undoes it."
+  fi
+}
+
+ext_remove() {
+  local -a versions names=() pkgs=() absent=() takes_cli
+  local raw n v found sim
+  mapfile -t versions < <(installed_versions)
+  for raw in "$@"; do
+    n=$(normalize_ext "$raw")
+    [[ " $NON_EXTENSIONS " != *" $n "* ]] ||
+      die "$n is a part of PHP, not an extension, so pvm leaves it to apt (pvm remove X.Y removes a whole version)"
+    if [[ " ${names[*]} " != *" $n "* ]]; then names+=("$n"); fi
+  done
+  for n in "${names[@]}"; do
+    found=''
+    for v in "${versions[@]}"; do
+      if pkg_installed "php$v-$n"; then
+        pkgs+=("php$v-$n")
+        found=1
+      fi
+    done
+    if [[ -z $found ]]; then absent+=("$n"); fi
+  done
+  ((${#absent[@]} == 0)) || die "not installed for any version: ${absent[*]}"
+
+  # Refuse anything that would take a PHP CLI with it (opcache and readline, for instance).
+  if ! sim=$(apt-get -s purge "${pkgs[@]}" 2>&1); then
+    printf '%s\n' "$sim" >&2
+    die "apt can't work out that removal; its messages are above"
+  fi
+  mapfile -t takes_cli < <(awk '$1 == "Purg" || $1 == "Remv" { print $2 }' <<<"$sim" |
+    grep -E '^php[0-9]+\.[0-9]+-cli$' || :)
+  ((${#takes_cli[@]} == 0)) || die "removing that would also remove ${takes_cli[*]}; nothing removed"
+
+  echo "Removing: ${pkgs[*]}"
+  sudo -v
+  sudo apt-get purge "${pkgs[@]}" # apt lists everything it will remove and asks first
+}
+
+# Running services that serve web requests with PHP for the versions given,
+# one per line: phpX.Y-fpm, and apache2 when it has a PHP module.
+running_web_units() {
+  local v apache=''
+  command -v systemctl >/dev/null || return 0
+  for v in "$@"; do
+    if systemctl is-active --quiet "php$v-fpm" 2>/dev/null; then echo "php$v-fpm"; fi
+    if pkg_installed "libapache2-mod-php$v"; then apache=1; fi
+  done
+  if [[ -n $apache ]] && systemctl is-active --quiet apache2 2>/dev/null; then echo apache2; fi
+}
+
+xdebug_cmd() {
+  local action=$1 v
+  local -a versions with=() without=() on=() off=() units
+  mapfile -t versions < <(installed_versions)
+  for v in "${versions[@]}"; do
+    if pkg_installed "php$v-xdebug"; then with+=("$v"); else without+=("$v"); fi
+  done
+  ((${#with[@]})) || die "xdebug isn't installed for any version; add it with: pvm ext-install xdebug"
+  case $action in
+    '') ;;
+    on | off)
+      sudo -v
+      for v in "${with[@]}"; do
+        if [[ $action == on ]]; then
+          sudo /usr/sbin/phpenmod -v "$v" -s ALL xdebug
+        else
+          sudo /usr/sbin/phpdismod -v "$v" -s ALL xdebug
+        fi
+        link_xdebug_overrides "$v" # for a settings file made after this version was installed
+      done
+      ;;
+    *) usage_error "usage: pvm xdebug [on|off]" ;;
+  esac
+  for v in "${with[@]}"; do
+    if xdebug_enabled "$v"; then on+=("$v"); else off+=("$v"); fi
+  done
+  if ((${#on[@]})); then printf 'xdebug on:  %s\n' "${on[*]}"; fi
+  if ((${#off[@]})); then printf 'xdebug off: %s\n' "${off[*]}"; fi
+  if ((${#without[@]})); then printf 'no xdebug package: %s\n' "${without[*]}"; fi
+  if [[ -f $XDEBUG_OVERRIDES ]]; then
+    printf 'Settings: %s\n' "$XDEBUG_OVERRIDES"
+  else
+    printf "No shared settings file. For xdebug settings every version's command line uses, put them\n"
+    printf 'in %s and run pvm xdebug on or off, which links that file in.\n' "$XDEBUG_OVERRIDES"
+  fi
+  if [[ -n $action ]]; then
+    mapfile -t units < <(running_web_units "${with[@]}")
+    if ((${#units[@]})); then
+      printf 'Web requests keep the old state until you run: sudo systemctl reload %s\n' "${units[*]}"
+    fi
+  fi
+}
+
+# Adds packages.sury.org/php to apt's sources, or moves to it from the frozen
+# PPA, following the maintainer's instructions for each case.
+repo_cmd() {
+  local yes='' state name=${REPO_URL#https://} pretty codename code answer tmp rc
+  case ${1-} in
+    '') ;;
+    -y | --yes) yes=1 ;;
+    *) usage_error "usage: pvm repo [--yes]" ;;
+  esac
+  state=$(php_repo)
+  if [[ $state == current ]]; then
+    echo "apt has the PHP repository: $name"
+    if has_old_ppa; then
+      echo "It still has the frozen $OLD_PPA too; remove that with: sudo add-apt-repository --remove $OLD_PPA"
+    fi
+    return 0
+  fi
+
+  [[ -r /etc/os-release ]] || die "can't tell which distro this is: /etc/os-release is missing"
+  pretty=$(os_field PRETTY_NAME)
+  # Derivatives (Mint, Pop!_OS, ...) name the release they are built on
+  codename=$(os_field UBUNTU_CODENAME)
+  [[ -n $codename ]] || codename=$(os_field DEBIAN_CODENAME)
+  [[ -n $codename ]] || codename=$(os_field VERSION_CODENAME)
+  [[ $codename =~ ^[a-z][a-z0-9-]*$ ]] || die "can't tell which Debian or Ubuntu release $pretty is"
+  command -v curl >/dev/null || die "pvm repo needs curl; install it with: sudo apt-get install curl ca-certificates"
+
+  # The repository only has some releases; find out before changing anything.
+  code=$(curl -sS -o /dev/null -I -w '%{http_code}' --max-time 10 "$REPO_URL/dists/$codename/Release" 2>/dev/null) || code=''
+  case $code in
+    200) ;;
+    404)
+      [[ $pretty == *"$codename"* ]] || pretty+=" ($codename)"
+      die "$name has no packages for $pretty."$'\n'"It covers Ubuntu LTS releases and Debian stable and oldstable, not interim, testing or rolling releases: https://deb.sury.org/#supported-releases"
+      ;;
+    *) die "couldn't reach $name to check that it has packages for $pretty" ;;
+  esac
+
+  if [[ $state == frozen ]]; then
+    printf '%s is frozen and gets no more updates; its packages moved to %s.\n\n' "$OLD_PPA" "$name"
+  fi
+  printf 'PHP repository for %s: %s (see https://deb.sury.org/)\n\n' "$pretty" "$name"
+  printf 'pvm will, using sudo:\n'
+  if [[ $state == frozen ]]; then
+    printf "  - install debsuryorg-repository-php, the maintainer's package that sets up the new repository\n"
+    printf '  - remove %s\n' "$OLD_PPA"
+  else
+    printf '  - install its signing key, the package at\n    %s\n' "$REPO_KEYRING_URL"
+    printf '  - write %s\n' "$REPO_SOURCE"
+  fi
+  printf '  - run apt-get update\n'
+  printf 'Installed PHP packages stay as they are.\n\n'
+  if [[ -z $yes ]]; then
+    [[ -t 0 ]] || die "there is no terminal to ask on; to go ahead without asking, run: pvm repo --yes"
+    read -r -p 'Go ahead? [Y/n] ' answer
+    [[ -z $answer || $answer == [Yy]* ]] || die "nothing was changed"
+  fi
+
+  sudo -v
+  if [[ $state == frozen ]]; then
+    sudo apt-get update -qq
+    sudo apt-get install -y debsuryorg-repository-php
+    if command -v add-apt-repository >/dev/null; then
+      sudo add-apt-repository -y --remove "$OLD_PPA" >/dev/null # it prints the PPA's whole description
+    else
+      echo "add-apt-repository isn't installed, so $OLD_PPA stays; delete its file in /etc/apt/sources.list.d by hand." >&2
+    fi
+  else
+    tmp=$(mktemp -d)
+    rc=0
+    curl -fsSL --max-time 60 -o "$tmp/keyring.deb" "$REPO_KEYRING_URL" && sudo dpkg -i "$tmp/keyring.deb" || rc=$?
+    rm -f "$tmp/keyring.deb"
+    rmdir "$tmp"
+    ((rc == 0)) || die "couldn't download and install the signing key from $REPO_KEYRING_URL"
+    # The repository's file used to be php.list; two files for it would clash
+    if grep -qsF "$name" /etc/apt/sources.list.d/php.list; then
+      sudo rm -f /etc/apt/sources.list.d/php.list
+    fi
+    printf 'Types: deb\nURIs: %s/\nSuites: %s\nComponents: main\nSigned-By: %s\n' \
+      "$REPO_URL" "$codename" "$REPO_KEYRING" | sudo tee "$REPO_SOURCE" >/dev/null
+  fi
+  if ! sudo apt-get update -qq || ! has_repo; then
+    if [[ $state == frozen ]]; then die "apt still can't see $name; its messages above say why"; fi
+    sudo rm -f "$REPO_SOURCE"
+    die "apt still can't see $name, so pvm removed $REPO_SOURCE again; apt's messages above say why"
+  fi
+  printf '\napt now has the PHP repository: %s\nSee the versions it offers with: pvm show\n' "$name"
+}
+
+# Hidden helpers for the shell integration ------------------------------------
+
+# Creates (or refreshes) this user's folder of links to version $1's tools
+# (php, phar, phpize, ...) and prints its path; `pvm use` puts it first on PATH.
+make_shim() {
+  local v=${1#php} name dir
+  is_version "$v" || die "not a version: '$1'"
+  is_installed_version "$v" || not_installed "$v"
+  dir=$SHIM_ROOT/$v
+  mkdir -p "$dir"
+  for name in $TOOLS; do
+    if [[ -x /usr/bin/$name$v ]]; then
+      ln -sfn "/usr/bin/$name$v" "$dir/$name"
+    else
+      rm -f "$dir/$name"
+    fi
+  done
+  printf '%s\n' "$dir"
+}
+
+# Prints "X.Y path" for the nearest .php-version file at or above $PWD.
+version_file() {
+  local dir=$PWD line
+  while :; do
+    if [[ -f $dir/.php-version ]]; then
+      line=$(head -n 1 "$dir/.php-version")
+      line=${line//[[:space:]]/}
+      line=${line#php}
+      [[ $line =~ ^([0-9]+\.[0-9]+) ]] || die "$dir/.php-version doesn't name a PHP version: '$line'"
+      printf '%s %s\n' "${BASH_REMATCH[1]}" "$dir/.php-version"
+      return 0
+    fi
+    if [[ $dir == / ]]; then break; fi
+    dir=$(dirname "$dir")
+  done
+  die "no .php-version file in $PWD or any folder above it; name a version: pvm use X.Y"
+}
+
+complete_words() {
+  local v
+  case $1 in
+    installed) installed_versions ;;
+    installable)
+      comm -23 <(apt-cache pkgnames php 2>/dev/null |
+        sed -n 's/^php\([0-9][0-9]*\.[0-9][0-9]*\)-cli$/\1/p' | sort) <(installed_versions | sort)
+      ;;
+    extensions)
+      for v in $(installed_versions); do
+        apt-cache pkgnames "php$v-" 2>/dev/null | sed "s/^php$v-//"
+      done | filter_extensions | sort -u
+      ;;
+    installed-extensions)
+      installed_pkgs 'php*' | sed -n 's/^php[0-9][0-9]*\.[0-9][0-9]*-//p' | filter_extensions | sort -u
+      ;;
+    *) die "unknown completion: $1" ;;
+  esac
+}
+
+init_bash() {
+  local self
+  # The integration calls this script by its full path, so it works whether or
+  # not the script is on PATH and whatever its file is called.
+  self=$(realpath -s -- "$0") || die "can't work out where pvm is installed"
+  [[ -x $self ]] || die "$self isn't executable; run: chmod +x $self"
+  cat <<'EOF'
+# pvm shell integration: `pvm use` (a per-shell PHP version) and tab completion.
+# Loaded from ~/.bashrc with: eval "$(pvm init bash)"
+EOF
+  printf '_pvm_bin=%q\n' "$self"
+  cat <<'EOF'
+pvm() {
+  local rc=0 gone
+  if [[ ${1-} == use ]]; then
+    shift
+    _pvm_use "$@" || rc=$?
+  else
+    "$_pvm_bin" "$@" || rc=$?
+    # a removed version can't stay this shell's PHP
+    if [[ -n ${PVM_USE-} && ! -x /usr/bin/php$PVM_USE ]]; then
+      gone=$PVM_USE
+      _pvm_use system >/dev/null
+      echo "pvm: PHP $gone is gone, so this shell is back on the system default" >&2
+    fi
+  fi
+  return "$rc"
+}
+
+_pvm_use() {
+  local target=${1-} from='' found shim p
+  if (($# > 1)); then
+    echo "pvm: usage: pvm use [X.Y|system]" >&2
+    return 2
+  fi
+  if [[ -z $target ]]; then
+    found=$("$_pvm_bin" __version-file) || return
+    target=${found%% *}
+    from=", from ${found#* }"
+  fi
+  target=${target#php}
+  if [[ $target != system ]]; then
+    shim=$("$_pvm_bin" __shim "$target") || return
+  fi
+  if [[ -n ${PVM_SHIM-} ]]; then
+    p=":$PATH:"
+    p=${p//":$PVM_SHIM:"/:}
+    p=${p#:}
+    PATH=${p%:}
+  fi
+  if [[ $target == system ]]; then
+    unset PVM_USE PVM_SHIM
+  else
+    PATH=$shim:$PATH
+    export PVM_USE=$target PVM_SHIM=$shim
+  fi
+  hash -r
+  echo "this shell -> $(command -v php) ($(php -n -r 'echo PHP_VERSION;')$from)"
+}
+
+_pvm_complete() {
+  local cur=${COMP_WORDS[COMP_CWORD]} words=''
+  if ((COMP_CWORD == 1)); then
+    words="use show install remove ext-show ext-install ext-remove xdebug repo init help $("$_pvm_bin" __complete installed 2>/dev/null)"
+  elif ((COMP_CWORD == 2)); then
+    case ${COMP_WORDS[1]} in
+      use) words="system $("$_pvm_bin" __complete installed 2>/dev/null)" ;;
+      install) words=$("$_pvm_bin" __complete installable 2>/dev/null) ;;
+      remove) words=$("$_pvm_bin" __complete installed 2>/dev/null) ;;
+      xdebug) words='on off' ;;
+      repo) words='--yes' ;;
+      init) words='bash' ;;
+    esac
+  fi
+  case ${COMP_WORDS[1]-} in
+    ext-install) ((COMP_CWORD < 2)) || words=$("$_pvm_bin" __complete extensions 2>/dev/null) ;;
+    ext-remove) ((COMP_CWORD < 2)) || words=$("$_pvm_bin" __complete installed-extensions 2>/dev/null) ;;
+  esac
+  mapfile -t COMPREPLY < <(compgen -W "$words" -- "$cur")
+}
+complete -F _pvm_complete pvm
+EOF
+}
+
+case ${1-} in
+  '')
+    (($# == 0)) || usage_error "unknown command: ''"
+    list
+    ;;
+  help | -h | --help) usage ;;
+  --version)
+    (($# == 1)) || usage_error "pvm --version takes no arguments"
+    printf 'pvm %s\n' "$PVM_VERSION"
+    ;;
+  show)
+    (($# == 1)) || usage_error "pvm show takes no arguments"
+    show
+    ;;
+  install)
+    (($# == 2)) || usage_error "usage: pvm install X.Y"
+    install_version "$2"
+    ;;
+  remove)
+    (($# == 2)) || usage_error "usage: pvm remove X.Y"
+    remove_version "$2"
+    ;;
+  use)
+    die "pvm use changes this shell, so it runs through the shell integration. Add this line to ~/.bashrc and open a new terminal: eval \"\$(pvm init bash)\""
+    ;;
+  ext-show)
+    (($# <= 2)) || usage_error "usage: pvm ext-show [TEXT]"
+    ext_show "${2-}"
+    ;;
+  ext-install)
+    (($# >= 2)) || usage_error "usage: pvm ext-install EXT [EXT ...]"
+    shift
+    ext_install "$@"
+    ;;
+  ext-remove)
+    (($# >= 2)) || usage_error "usage: pvm ext-remove EXT [EXT ...]"
+    shift
+    ext_remove "$@"
+    ;;
+  xdebug)
+    (($# <= 2)) || usage_error "usage: pvm xdebug [on|off]"
+    xdebug_cmd "${2-}"
+    ;;
+  repo)
+    (($# <= 2)) || usage_error "usage: pvm repo [--yes]"
+    repo_cmd "${2-}"
+    ;;
+  init)
+    [[ $# -eq 2 && $2 == bash ]] || usage_error "usage: pvm init bash (bash is the only shell supported)"
+    init_bash
+    ;;
+  __shim) make_shim "${2-}" ;;
+  __version-file) version_file ;;
+  __complete) complete_words "${2-}" ;;
+  *)
+    if (($# == 1)) && is_version "${1#php}"; then
+      switch_to "$1"
+    else
+      usage_error "not a version or command: $*"
+    fi
+    ;;
+esac

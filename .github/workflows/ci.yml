@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+# Cancel in-progress runs when a new push occurs
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege by default; jobs that need more opt in explicitly below.
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run ShellCheck
+        run: |
+          command -v shellcheck >/dev/null || sudo apt-get install -y -qq shellcheck
+          shellcheck --version
+          shellcheck pvm tests/*.sh
+
+  test:
+    name: Test (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every release packages.sury.org supports, plus one it doesn't
+        # (debian:sid), where pvm repo must refuse.
+        image:
+          - debian:bookworm
+          - debian:trixie
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - ubuntu:26.04
+          - debian:sid
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run the tests
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: tests/run.sh "$IMAGE"
+
+  # Works out the next version from the Conventional Commit messages since the
+  # last tag. Only pushes to master release.
+  version:
+    name: Determine Version
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    outputs:
+      latest_tag: ${{ steps.next.outputs.latest_tag }}
+      new_tag: ${{ steps.next.outputs.new_tag }}
+      needs_release: ${{ steps.next.outputs.needs_release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Calculate next version
+        id: next
+        run: |
+          LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
+          echo "latest_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+
+          # No previous tag: this is the first release.
+          if [ "$LATEST_TAG" = "v0.0.0" ]; then
+            echo "new_tag=v0.1.0" >> "$GITHUB_OUTPUT"
+            echo "needs_release=true" >> "$GITHUB_OUTPUT"
+            echo "Next version: v0.1.0 (first release)"
+            exit 0
+          fi
+
+          if [ "$(git rev-list "$LATEST_TAG..HEAD" --count)" -eq 0 ]; then
+            echo "needs_release=false" >> "$GITHUB_OUTPUT"
+            echo "No new commits since $LATEST_TAG"
+            exit 0
+          fi
+
+          # Decide the bump from Conventional Commit messages since the last tag.
+          #   feat: / feat(scope):            -> minor
+          #   <type>!: or "BREAKING CHANGE"   -> major
+          #   anything else (fix:, chore: ...) -> patch
+          SUBJECTS=$(git log "$LATEST_TAG..HEAD" --no-merges --format='%s')
+          BODIES=$(git log "$LATEST_TAG..HEAD" --no-merges --format='%B')
+          BUMP="patch"
+          if printf '%s\n' "$SUBJECTS" | grep -qE '^[a-z]+(\([^)]+\))?!:' \
+            || printf '%s\n' "$BODIES" | grep -qE 'BREAKING[ -]CHANGE'; then
+            BUMP="major"
+          elif printf '%s\n' "$SUBJECTS" | grep -qE '^feat(\([^)]+\))?:'; then
+            BUMP="minor"
+          fi
+
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST_TAG#v}"
+          case "$BUMP" in
+            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+            patch) PATCH=$((PATCH + 1)) ;;
+          esac
+          echo "new_tag=v${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_OUTPUT"
+          echo "needs_release=true" >> "$GITHUB_OUTPUT"
+          echo "Bump: ${BUMP} -> Next version: v${MAJOR}.${MINOR}.${PATCH}"
+
+  # Publishes the release only after ShellCheck and every test pass. The
+  # release is created as a draft, given its files, then published, so a
+  # published release always has both files (and with immutable releases on,
+  # can't change afterwards).
+  release:
+    name: Create Release
+    needs: [shellcheck, test, version]
+    if: needs.version.outputs.needs_release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the tag and the GitHub Release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Build the release files
+        env:
+          TAG: ${{ needs.version.outputs.new_tag }}
+        run: |
+          VERSION=${TAG#v}
+          mkdir dist
+          sed "s/^readonly PVM_VERSION=dev\$/readonly PVM_VERSION=$VERSION/" pvm > dist/pvm
+          chmod +x dist/pvm
+          # The version must have been written in, or the release is wrong.
+          test "$(dist/pvm --version)" = "pvm $VERSION"
+          (cd dist && sha256sum pvm > pvm.sha256)
+          cat dist/pvm.sha256
+
+      - name: Write the release notes
+        env:
+          LATEST_TAG: ${{ needs.version.outputs.latest_tag }}
+        run: |
+          if [ "$LATEST_TAG" = "v0.0.0" ]; then
+            git log --pretty=format:"- %s (%h)" --no-merges > notes.md
+          else
+            git log "$LATEST_TAG..HEAD" --pretty=format:"- %s (%h)" --no-merges > notes.md
+          fi
+          cat notes.md
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.new_tag }}
+        run: |
+          gh release create "$TAG" dist/pvm dist/pvm.sha256 \
+            --draft --target "$GITHUB_SHA" --title "pvm $TAG" --notes-file notes.md
+          gh release edit "$TAG" --draft=false
+          {
+            echo "## Released pvm $TAG"
+            echo
+            cat notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
