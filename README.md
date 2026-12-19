@@ -151,6 +151,11 @@ buying commercial support through
 [PHP LTS by Freexian](https://www.freexian.com/lts/php/) helps support the
 project. pvm is an independent tool and not affiliated with either.
 
+## Security
+
+To report a vulnerability, follow the [security policy](SECURITY.md) instead of
+opening a public issue.
+
 ## License
 
 pvm is released under the [MIT License](LICENSE).
