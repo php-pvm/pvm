@@ -55,6 +55,25 @@ jobs:
           IMAGE: ${{ matrix.image }}
         run: tests/run.sh "$IMAGE"
 
+  # The one check the branch rule for master requires, so the rule doesn't have
+  # to follow the image list above. It always runs, because a skipped required
+  # check counts as passed, and fails unless both jobs succeeded.
+  required:
+    name: Required Checks
+    needs: [shellcheck, test]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Check the results
+        env:
+          SHELLCHECK: ${{ needs.shellcheck.result }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          echo "ShellCheck: $SHELLCHECK"
+          echo "Test: $TEST"
+          [ "$SHELLCHECK" = success ] && [ "$TEST" = success ]
+
   # Works out the next version from the Conventional Commit messages since the
   # last tag. Only pushes to master release.
   version:
