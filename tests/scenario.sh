@@ -52,6 +52,7 @@ says_all() {
   for text; do says "$text" || return 1; done
 }
 refused_with() { exited 1 && says "$1"; }
+no_control_characters() { [[ ! ${out//$'\n'/} =~ [[:cntrl:]] ]]; }
 names_a_version() { [[ $out =~ ^pvm\ [^[:space:]]+$ ]]; }
 printed_php() { [[ $out == "$1".* ]]; }
 
@@ -124,6 +125,11 @@ full() {
   # shellcheck disable=SC2016 # expanded by the inner shell
   run bash -c 'cd ~/project/src && eval "$(pvm init bash)" && pvm use >/dev/null && php -r "echo PHP_VERSION;"'
   check 'pvm use reads .php-version from a parent folder' printed_php 8.4
+  printf '\033[2Jnonsense\n' >~/project/.php-version # an escape code that clears the screen
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  run bash -c 'cd ~/project && eval "$(pvm init bash)" && pvm use'
+  check 'pvm use refuses a .php-version that names no version' refused_with "doesn't name a PHP version"
+  check "the file's control characters aren't printed as they are" no_control_characters
 
   run pvm remove 8.5
   check 'remove refuses the system default' refused_with 'system default'

@@ -888,7 +888,8 @@ version_file() {
       line=$(head -n 1 "$dir/.php-version")
       line=${line//[[:space:]]/}
       line=${line#php}
-      [[ $line =~ ^([0-9]+\.[0-9]+) ]] || die "$dir/.php-version doesn't name a PHP version: '$line'"
+      # @Q quotes the text and escapes control characters: the file can be anyone's
+      [[ $line =~ ^([0-9]+\.[0-9]+) ]] || die "$dir/.php-version doesn't name a PHP version: ${line@Q}"
       printf '%s %s\n' "${BASH_REMATCH[1]}" "$dir/.php-version"
       return 0
     fi

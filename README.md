@@ -36,7 +36,7 @@ Fedora, RHEL, Arch, openSUSE, Alpine and macOS are not supported.
 
 ## Requirements
 
-- bash 4 or later, apt and sudo, which every supported release has
+- bash 4.4 or later, apt and sudo, which every supported release has
 - curl, for `pvm repo` and for the support dates in `pvm show`
 - jq (optional), for the support dates in `pvm show`
 
